@@ -1,0 +1,57 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+    function profile() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+    function isActive() {
+      return signedIn()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && profile().activeStatus == true;
+    }
+    function isAdmin() {
+      return isActive() && profile().role == 'admin';
+    }
+
+    // A person may create ONLY their own pending, non-admin account.
+    match /users/{uid} {
+      allow read: if signedIn() && (request.auth.uid == uid || isAdmin());
+      allow create: if signedIn()
+                    && request.auth.uid == uid
+                    && request.resource.data.activeStatus == false
+                    && request.resource.data.role == 'staff';
+      allow update, delete: if isAdmin();
+    }
+
+    match /evacuationCenters/{id} {
+      allow read: if isActive();
+      allow write: if isAdmin();
+    }
+
+    match /evacuees/{id} {
+      allow read, create, update: if isActive();
+      allow delete: if isAdmin();
+    }
+
+    // Transfers are append-only so history is preserved.
+    match /transfers/{id} {
+      allow read, create: if isActive();
+      allow update, delete: if false;
+    }
+
+    match /assistance/{id} {
+      allow read, create: if isActive();
+      allow update, delete: if isAdmin();
+    }
+
+    match /activityRecords/{id} {
+      allow read: if isAdmin();
+      allow create: if isActive();
+      allow update, delete: if false;
+    }
+  }
+}
