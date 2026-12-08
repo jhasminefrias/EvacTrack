@@ -6,6 +6,8 @@ class EvacuationCenter {
   final String barangay;
   final int capacity;
   final bool activeStatus;
+  final double? latitude;
+  final double? longitude;
 
   const EvacuationCenter({
     required this.id,
@@ -13,6 +15,8 @@ class EvacuationCenter {
     required this.barangay,
     required this.capacity,
     required this.activeStatus,
+    this.latitude,
+    this.longitude,
   });
 
   factory EvacuationCenter.fromDoc(
@@ -24,6 +28,8 @@ class EvacuationCenter {
       barangay: (d['barangay'] ?? '') as String,
       capacity: (d['capacity'] ?? 0) as int,
       activeStatus: (d['activeStatus'] ?? true) as bool,
+      latitude: (d['latitude'] as num?)?.toDouble(),
+      longitude: (d['longitude'] as num?)?.toDouble(),
     );
   }
 
@@ -32,5 +38,7 @@ class EvacuationCenter {
         'barangay': barangay,
         'capacity': capacity,
         'activeStatus': activeStatus,
+        if (latitude != null) 'latitude': latitude,
+        if (longitude != null) 'longitude': longitude,
       };
 }

@@ -238,6 +238,8 @@ class FirestoreService {
           barangay: 'Poblacion',
           capacity: 150,
           activeStatus: true,
+          latitude: 7.9042,
+          longitude: 125.0928,
         ),
         EvacuationCenter(
           id: 'center-2',
@@ -245,6 +247,8 @@ class FirestoreService {
           barangay: 'Bagontaas',
           capacity: 120,
           activeStatus: true,
+          latitude: 7.9494,
+          longitude: 125.1076,
         ),
         EvacuationCenter(
           id: 'center-3',
@@ -252,6 +256,8 @@ class FirestoreService {
           barangay: 'Lilingayon',
           capacity: 95,
           activeStatus: true,
+          latitude: 7.9658,
+          longitude: 124.9144,
         ),
       ]);
     }
