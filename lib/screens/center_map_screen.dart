@@ -24,6 +24,18 @@ class _CenterMapScreenState extends State<CenterMapScreen> {
   late final Stream<List<Evacuee>> _evacueesStream;
 
   String? _selectedCenterId;
+  bool _tileLoadFailed = false;
+  int _tileReload = 0;
+
+  void _reportTileError(int reload) {
+    final binding = WidgetsBinding.instance;
+    binding.addPostFrameCallback((_) {
+      if (mounted && reload == _tileReload && !_tileLoadFailed) {
+        setState(() => _tileLoadFailed = true);
+      }
+    });
+    binding.ensureVisualUpdate();
+  }
 
   @override
   void initState() {
@@ -39,21 +51,18 @@ class _CenterMapScreenState extends State<CenterMapScreen> {
     super.dispose();
   }
 
-  /// Resolves real GPS coordinates from Firestore fields or known Valencia City barangay coords.
-  static LatLng _coordinatesFor(EvacuationCenter center, int index) {
-    if (center.latitude != null && center.longitude != null) {
-      return LatLng(center.latitude!, center.longitude!);
+  static LatLng? _coordinatesFor(EvacuationCenter center) {
+    final latitude = center.latitude;
+    final longitude = center.longitude;
+    if (latitude == null ||
+        longitude == null ||
+        !latitude.isFinite ||
+        !longitude.isFinite ||
+        latitude.abs() > 90 ||
+        longitude.abs() > 180) {
+      return null;
     }
-    final brgy = center.barangay.toLowerCase();
-    if (brgy.contains('poblacion')) return const LatLng(7.9042, 125.0928);
-    if (brgy.contains('bagontaas')) return const LatLng(7.9494, 125.1076);
-    if (brgy.contains('lilingayon')) return const LatLng(7.9658, 124.9144);
-    const fallbacks = [
-      LatLng(7.9042, 125.0928),
-      LatLng(7.9494, 125.1076),
-      LatLng(7.9658, 124.9144),
-    ];
-    return fallbacks[index % fallbacks.length];
+    return LatLng(latitude, longitude);
   }
 
   /// Display order: 1 Valencia City Gym, 2 Bagontaas, 3 Lilingayon.
@@ -74,25 +83,23 @@ class _CenterMapScreenState extends State<CenterMapScreen> {
     return sorted;
   }
 
-  void _selectCenter(EvacuationCenter center, int index) {
+  void _selectCenter(EvacuationCenter center, LatLng? point) {
     final nextId = _selectedCenterId == center.id ? null : center.id;
     setState(() => _selectedCenterId = nextId);
-    if (nextId != null) {
-      _mapController.move(_coordinatesFor(center, index), 14.0);
-    } else {
+    if (nextId == null) {
       _mapController.move(_valenciaCenter, 11.4);
+    } else if (point != null) {
+      _mapController.move(point, 14.0);
     }
   }
 
-  void _fitAllCenters(List<EvacuationCenter> centers) {
+  void _fitAllCenters(Iterable<LatLng> locations) {
     setState(() => _selectedCenterId = null);
-    if (centers.isEmpty) {
+    final points = locations.toSet().toList();
+    if (points.isEmpty) {
       _mapController.move(_valenciaCenter, 11.4);
       return;
     }
-    final points = [
-      for (var i = 0; i < centers.length; i++) _coordinatesFor(centers[i], i),
-    ];
     if (points.length == 1) {
       _mapController.move(points.first, 14.0);
       return;
@@ -128,8 +135,15 @@ class _CenterMapScreenState extends State<CenterMapScreen> {
             }
 
             final centers = _orderedCenters(centerSnap.data!);
-            final activeEvacuees =
-                evSnap.data!.where((e) => e.isActive).toList();
+            final tileReload = _tileReload;
+            final locations = <String, LatLng>{
+              for (final center in centers)
+                if (_coordinatesFor(center) case final LatLng point)
+                  center.id: point,
+            };
+            final activeEvacuees = evSnap.data!
+                .where((e) => e.isActive)
+                .toList();
             final occupancy = <String, int>{};
             for (final e in activeEvacuees) {
               occupancy[e.currentCenterId] =
@@ -144,7 +158,7 @@ class _CenterMapScreenState extends State<CenterMapScreen> {
                 if (centers[i].id == _selectedCenterId) {
                   selectedCenter = centers[i];
                   selectedNumber = i + 1;
-                  selectedPoint = _coordinatesFor(centers[i], i);
+                  selectedPoint = locations[centers[i].id];
                   break;
                 }
               }
@@ -203,22 +217,29 @@ class _CenterMapScreenState extends State<CenterMapScreen> {
                         ),
                         children: [
                           TileLayer(
-                            urlTemplate:
-                                'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
-                            userAgentPackageName: 'com.cmu.evactrack',
+                            key: ValueKey(tileReload),
+                            urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+                            userAgentPackageName:
+                                'com.cmu.evactrack.evac_track',
+                            errorTileCallback: (_, _, _) =>
+                                _reportTileError(tileReload),
                             evictErrorTileStrategy:
                                 EvictErrorTileStrategy.dispose,
                           ),
                           MarkerLayer(
                             markers: [
                               for (var i = 0; i < centers.length; i++)
-                                _buildMarker(
-                                  center: centers[i],
-                                  number: i + 1,
-                                  point: _coordinatesFor(centers[i], i),
-                                  selected: _selectedCenterId == centers[i].id,
-                                  onTap: () => _selectCenter(centers[i], i),
-                                ),
+                                if (locations[centers[i].id]
+                                    case final LatLng point)
+                                  _buildMarker(
+                                    center: centers[i],
+                                    number: i + 1,
+                                    point: point,
+                                    selected:
+                                        _selectedCenterId == centers[i].id,
+                                    onTap: () =>
+                                        _selectCenter(centers[i], point),
+                                  ),
                             ],
                           ),
                         ],
@@ -228,7 +249,9 @@ class _CenterMapScreenState extends State<CenterMapScreen> {
                         left: 12,
                         child: Container(
                           padding: const EdgeInsets.symmetric(
-                              horizontal: 12, vertical: 6),
+                            horizontal: 12,
+                            vertical: 6,
+                          ),
                           decoration: BoxDecoration(
                             color: Colors.white.withValues(alpha: 0.95),
                             borderRadius: BorderRadius.circular(8),
@@ -282,17 +305,19 @@ class _CenterMapScreenState extends State<CenterMapScreen> {
                             _MapControlButton(
                               tooltip: 'Fit all centers',
                               icon: Icons.my_location,
-                              onPressed: () => _fitAllCenters(centers),
+                              onPressed: () => _fitAllCenters(locations.values),
                             ),
                           ],
                         ),
                       ),
                       Positioned(
                         left: 12,
-                        bottom: 12,
+                        bottom: 38,
                         child: Container(
                           padding: const EdgeInsets.symmetric(
-                              horizontal: 12, vertical: 7),
+                            horizontal: 12,
+                            vertical: 7,
+                          ),
                           decoration: BoxDecoration(
                             color: Colors.white.withValues(alpha: 0.95),
                             borderRadius: BorderRadius.circular(8),
@@ -333,13 +358,15 @@ class _CenterMapScreenState extends State<CenterMapScreen> {
                         bottom: 12,
                         child: Container(
                           padding: const EdgeInsets.symmetric(
-                              horizontal: 8, vertical: 4),
+                            horizontal: 8,
+                            vertical: 4,
+                          ),
                           decoration: BoxDecoration(
                             color: Colors.white.withValues(alpha: 0.88),
                             borderRadius: BorderRadius.circular(6),
                           ),
                           child: const Text(
-                            '© OpenStreetMap',
+                            '© OpenStreetMap contributors',
                             style: TextStyle(
                               fontSize: 10,
                               color: AppColors.muted,
@@ -351,6 +378,21 @@ class _CenterMapScreenState extends State<CenterMapScreen> {
                     ],
                   ),
                 ),
+                if (_tileLoadFailed)
+                  Row(
+                    children: [
+                      const Expanded(
+                        child: Text('Some map tiles could not load.'),
+                      ),
+                      TextButton(
+                        onPressed: () => setState(() {
+                          _tileLoadFailed = false;
+                          _tileReload++;
+                        }),
+                        child: const Text('Retry map'),
+                      ),
+                    ],
+                  ),
                 const SizedBox(height: 16),
                 if (selectedCenter == null)
                   AppCard(
@@ -377,7 +419,10 @@ class _CenterMapScreenState extends State<CenterMapScreen> {
                             number: i + 1,
                             center: centers[i],
                             occupied: occupancy[centers[i].id] ?? 0,
-                            onTap: () => _selectCenter(centers[i], i),
+                            onTap: () => _selectCenter(
+                              centers[i],
+                              locations[centers[i].id],
+                            ),
                           ),
                       ],
                     ),
@@ -386,13 +431,13 @@ class _CenterMapScreenState extends State<CenterMapScreen> {
                   _SelectedCenterCard(
                     number: selectedNumber,
                     center: selectedCenter,
-                    point: selectedPoint!,
+                    point: selectedPoint,
                     occupied: occupancy[selectedCenter.id] ?? 0,
-                    onShowAll: () => _fitAllCenters(centers),
+                    onShowAll: () => _fitAllCenters(locations.values),
                   ),
                 const SizedBox(height: 14),
                 const Text(
-                  'Center locations via OpenStreetMap. No live GPS tracking of evacuees, responders, or vehicles.',
+                  'The map shows centers with saved coordinates.',
                   style: TextStyle(
                     fontSize: 12,
                     color: AppColors.muted,
@@ -575,11 +620,7 @@ class _CenterListRow extends StatelessWidget {
                 ],
               ),
             ),
-            const Icon(
-              Icons.chevron_right,
-              size: 20,
-              color: AppColors.teal,
-            ),
+            const Icon(Icons.chevron_right, size: 20, color: AppColors.teal),
           ],
         ),
       ),
@@ -590,7 +631,7 @@ class _CenterListRow extends StatelessWidget {
 class _SelectedCenterCard extends StatelessWidget {
   final int number;
   final EvacuationCenter center;
-  final LatLng point;
+  final LatLng? point;
   final int occupied;
   final VoidCallback onShowAll;
 
@@ -604,14 +645,15 @@ class _SelectedCenterCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final location = point;
     final ratio = center.capacity == 0
         ? 0.0
         : (occupied / center.capacity).clamp(0.0, 1.0);
     final barColor = ratio >= 0.9
         ? AppColors.danger
         : ratio >= 0.7
-            ? AppColors.amber
-            : AppColors.teal;
+        ? AppColors.amber
+        : AppColors.teal;
 
     return AppCard(
       padding: const EdgeInsets.all(20),
@@ -652,18 +694,14 @@ class _SelectedCenterCard extends StatelessWidget {
           const SizedBox(height: 8),
           Text(
             '${center.barangay}, Valencia City, Bukidnon',
-            style: const TextStyle(
-              fontSize: 13,
-              color: AppColors.muted,
-            ),
+            style: const TextStyle(fontSize: 13, color: AppColors.muted),
           ),
           const SizedBox(height: 4),
           Text(
-            'Coordinates: ${point.latitude.toStringAsFixed(4)}° N, ${point.longitude.toStringAsFixed(4)}° E',
-            style: const TextStyle(
-              fontSize: 12,
-              color: AppColors.subtle,
-            ),
+            location == null
+                ? 'Location unavailable'
+                : '${location.latitude.toStringAsFixed(5)}, ${location.longitude.toStringAsFixed(5)}',
+            style: const TextStyle(fontSize: 12, color: AppColors.subtle),
           ),
           const SizedBox(height: 14),
           Row(
