@@ -1,3 +1,5 @@
+import 'package:flutter_map/flutter_map.dart';
+import 'package:latlong2/latlong.dart' show LatLng;
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 
@@ -15,10 +17,25 @@ class CenterMapScreen extends StatefulWidget {
 }
 
 class _CenterMapScreenState extends State<CenterMapScreen> {
+  static const _valenciaCenter = LatLng(7.928, 125.045);
+
+  final MapController _mapController = MapController();
   late final Stream<List<EvacuationCenter>> _centersStream;
   late final Stream<List<Evacuee>> _evacueesStream;
 
   String? _selectedCenterId;
+  bool _tileLoadFailed = false;
+  int _tileReload = 0;
+
+  void _reportTileError(int reload) {
+    final binding = WidgetsBinding.instance;
+    binding.addPostFrameCallback((_) {
+      if (mounted && reload == _tileReload && !_tileLoadFailed) {
+        setState(() => _tileLoadFailed = true);
+      }
+    });
+    binding.ensureVisualUpdate();
+  }
 
   @override
   void initState() {
@@ -28,23 +45,27 @@ class _CenterMapScreenState extends State<CenterMapScreen> {
     _evacueesStream = fs.evacuees();
   }
 
-  /// Illustrative normalized coordinates matching the Figma map layout.
-  static Offset _pinFraction(EvacuationCenter center, int index) {
-    final brgy = center.barangay.toLowerCase();
-    if (brgy.contains('poblacion')) return const Offset(0.47, 0.44);
-    if (brgy.contains('bagontaas')) return const Offset(0.19, 0.21);
-    if (brgy.contains('lilingayon')) return const Offset(0.73, 0.69);
-    const fallbacks = [
-      Offset(0.47, 0.44),
-      Offset(0.19, 0.21),
-      Offset(0.73, 0.69),
-      Offset(0.72, 0.25),
-      Offset(0.24, 0.72),
-    ];
-    return fallbacks[index % fallbacks.length];
+  @override
+  void dispose() {
+    _mapController.dispose();
+    super.dispose();
   }
 
-  /// Display order matching Figma: 1 Valencia City Gym, 2 Bagontaas, 3 Lilingayon.
+  static LatLng? _coordinatesFor(EvacuationCenter center) {
+    final latitude = center.latitude;
+    final longitude = center.longitude;
+    if (latitude == null ||
+        longitude == null ||
+        !latitude.isFinite ||
+        !longitude.isFinite ||
+        latitude.abs() > 90 ||
+        longitude.abs() > 180) {
+      return null;
+    }
+    return LatLng(latitude, longitude);
+  }
+
+  /// Display order: 1 Valencia City Gym, 2 Bagontaas, 3 Lilingayon.
   List<EvacuationCenter> _orderedCenters(List<EvacuationCenter> centers) {
     int rank(EvacuationCenter c) {
       final b = c.barangay.toLowerCase();
@@ -60,6 +81,33 @@ class _CenterMapScreenState extends State<CenterMapScreen> {
       return r != 0 ? r : a.centerName.compareTo(b.centerName);
     });
     return sorted;
+  }
+
+  void _selectCenter(EvacuationCenter center, LatLng? point) {
+    final nextId = _selectedCenterId == center.id ? null : center.id;
+    setState(() => _selectedCenterId = nextId);
+    if (nextId == null) {
+      _mapController.move(_valenciaCenter, 11.4);
+    } else if (point != null) {
+      _mapController.move(point, 14.0);
+    }
+  }
+
+  void _fitAllCenters(Iterable<LatLng> locations) {
+    setState(() => _selectedCenterId = null);
+    final points = locations.toSet().toList();
+    if (points.isEmpty) {
+      _mapController.move(_valenciaCenter, 11.4);
+      return;
+    }
+    if (points.length == 1) {
+      _mapController.move(points.first, 14.0);
+      return;
+    }
+    final bounds = LatLngBounds.fromPoints(points);
+    _mapController.fitCamera(
+      CameraFit.bounds(bounds: bounds, padding: const EdgeInsets.all(54)),
+    );
   }
 
   @override
@@ -87,8 +135,15 @@ class _CenterMapScreenState extends State<CenterMapScreen> {
             }
 
             final centers = _orderedCenters(centerSnap.data!);
-            final activeEvacuees =
-                evSnap.data!.where((e) => e.isActive).toList();
+            final tileReload = _tileReload;
+            final locations = <String, LatLng>{
+              for (final center in centers)
+                if (_coordinatesFor(center) case final LatLng point)
+                  center.id: point,
+            };
+            final activeEvacuees = evSnap.data!
+                .where((e) => e.isActive)
+                .toList();
             final occupancy = <String, int>{};
             for (final e in activeEvacuees) {
               occupancy[e.currentCenterId] =
@@ -97,11 +152,13 @@ class _CenterMapScreenState extends State<CenterMapScreen> {
 
             EvacuationCenter? selectedCenter;
             int selectedNumber = 0;
+            LatLng? selectedPoint;
             if (_selectedCenterId != null) {
               for (var i = 0; i < centers.length; i++) {
                 if (centers[i].id == _selectedCenterId) {
                   selectedCenter = centers[i];
                   selectedNumber = i + 1;
+                  selectedPoint = locations[centers[i].id];
                   break;
                 }
               }
@@ -131,122 +188,211 @@ class _CenterMapScreenState extends State<CenterMapScreen> {
                 ),
                 const SizedBox(height: 6),
                 const Text(
-                  'Select a numbered pin to view center details.',
+                  'Interactive map of Valencia City centers. Tap a numbered pin to focus and view details.',
                   style: TextStyle(color: AppColors.muted, fontSize: 14),
                 ),
                 const SizedBox(height: 16),
                 Container(
-                  height: 390,
+                  height: 400,
                   decoration: BoxDecoration(
                     color: const Color(0xFFEAF0E9),
                     borderRadius: BorderRadius.circular(16),
-                    border: Border.all(color: const Color(0xFFD7E1D9)),
+                    border: Border.all(color: AppColors.border),
                   ),
                   clipBehavior: Clip.antiAlias,
-                  child: LayoutBuilder(
-                    builder: (context, constraints) {
-                      final w = constraints.maxWidth;
-                      final h = constraints.maxHeight;
-                      return Stack(
+                  child: Stack(
+                    children: [
+                      FlutterMap(
+                        mapController: _mapController,
+                        options: MapOptions(
+                          initialCenter: _valenciaCenter,
+                          initialZoom: 11.4,
+                          minZoom: 5,
+                          maxZoom: 18,
+                          onTap: (_, _) {
+                            if (_selectedCenterId != null) {
+                              setState(() => _selectedCenterId = null);
+                            }
+                          },
+                        ),
                         children: [
-                          Positioned.fill(
-                            child: CustomPaint(
-                              painter: _SchematicMapPainter(),
-                            ),
+                          TileLayer(
+                            key: ValueKey(tileReload),
+                            urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+                            userAgentPackageName:
+                                'com.cmu.evactrack.evac_track',
+                            errorTileCallback: (_, _, _) =>
+                                _reportTileError(tileReload),
+                            evictErrorTileStrategy:
+                                EvictErrorTileStrategy.dispose,
                           ),
-                          Positioned(
-                            top: 12,
-                            left: 12,
-                            child: Container(
-                              padding: const EdgeInsets.symmetric(
-                                  horizontal: 12, vertical: 6),
-                              decoration: BoxDecoration(
-                                color: Colors.white,
-                                borderRadius: BorderRadius.circular(8),
-                                boxShadow: const [
-                                  BoxShadow(
-                                    color: Color(0x12000000),
-                                    blurRadius: 6,
-                                    offset: Offset(0, 2),
+                          MarkerLayer(
+                            markers: [
+                              for (var i = 0; i < centers.length; i++)
+                                if (locations[centers[i].id]
+                                    case final LatLng point)
+                                  _buildMarker(
+                                    center: centers[i],
+                                    number: i + 1,
+                                    point: point,
+                                    selected:
+                                        _selectedCenterId == centers[i].id,
+                                    onTap: () =>
+                                        _selectCenter(centers[i], point),
                                   ),
-                                ],
-                              ),
-                              child: const Text(
-                                'Valencia City · Bukidnon',
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  fontWeight: FontWeight.w700,
-                                  color: AppColors.text,
-                                ),
-                              ),
-                            ),
-                          ),
-                          for (var i = 0; i < centers.length; i++)
-                            _buildPin(
-                              center: centers[i],
-                              number: i + 1,
-                              pos: _pinFraction(centers[i], i),
-                              width: w,
-                              height: h,
-                              selected: _selectedCenterId == centers[i].id,
-                            ),
-                          Positioned(
-                            left: 12,
-                            bottom: 12,
-                            child: Container(
-                              padding: const EdgeInsets.symmetric(
-                                  horizontal: 12, vertical: 7),
-                              decoration: BoxDecoration(
-                                color: Colors.white,
-                                borderRadius: BorderRadius.circular(8),
-                                boxShadow: const [
-                                  BoxShadow(
-                                    color: Color(0x12000000),
-                                    blurRadius: 6,
-                                    offset: Offset(0, 2),
-                                  ),
-                                ],
-                              ),
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Container(
-                                    width: 8,
-                                    height: 8,
-                                    decoration: const BoxDecoration(
-                                      color: AppColors.teal,
-                                      shape: BoxShape.circle,
-                                    ),
-                                  ),
-                                  const SizedBox(width: 7),
-                                  Text(
-                                    '${centers.length} operating ${centers.length == 1 ? 'center' : 'centers'}',
-                                    style: const TextStyle(
-                                      fontSize: 12,
-                                      fontWeight: FontWeight.w700,
-                                      color: AppColors.teal,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ),
-                          const Positioned(
-                            right: 12,
-                            bottom: 16,
-                            child: Text(
-                              'Illustrative pin positions',
-                              style: TextStyle(
-                                fontSize: 10,
-                                color: AppColors.muted,
-                              ),
-                            ),
+                            ],
                           ),
                         ],
-                      );
-                    },
+                      ),
+                      Positioned(
+                        top: 12,
+                        left: 12,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 6,
+                          ),
+                          decoration: BoxDecoration(
+                            color: Colors.white.withValues(alpha: 0.95),
+                            borderRadius: BorderRadius.circular(8),
+                            boxShadow: const [
+                              BoxShadow(
+                                color: Color(0x16000000),
+                                blurRadius: 6,
+                                offset: Offset(0, 2),
+                              ),
+                            ],
+                          ),
+                          child: const Text(
+                            'Valencia City · Bukidnon',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w700,
+                              color: AppColors.text,
+                            ),
+                          ),
+                        ),
+                      ),
+                      Positioned(
+                        top: 12,
+                        right: 12,
+                        child: Column(
+                          children: [
+                            _MapControlButton(
+                              tooltip: 'Zoom in',
+                              icon: Icons.add,
+                              onPressed: () {
+                                final cam = _mapController.camera;
+                                _mapController.move(
+                                  cam.center,
+                                  (cam.zoom + 1).clamp(5.0, 18.0),
+                                );
+                              },
+                            ),
+                            const SizedBox(height: 6),
+                            _MapControlButton(
+                              tooltip: 'Zoom out',
+                              icon: Icons.remove,
+                              onPressed: () {
+                                final cam = _mapController.camera;
+                                _mapController.move(
+                                  cam.center,
+                                  (cam.zoom - 1).clamp(5.0, 18.0),
+                                );
+                              },
+                            ),
+                            const SizedBox(height: 6),
+                            _MapControlButton(
+                              tooltip: 'Fit all centers',
+                              icon: Icons.my_location,
+                              onPressed: () => _fitAllCenters(locations.values),
+                            ),
+                          ],
+                        ),
+                      ),
+                      Positioned(
+                        left: 12,
+                        bottom: 38,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 7,
+                          ),
+                          decoration: BoxDecoration(
+                            color: Colors.white.withValues(alpha: 0.95),
+                            borderRadius: BorderRadius.circular(8),
+                            boxShadow: const [
+                              BoxShadow(
+                                color: Color(0x16000000),
+                                blurRadius: 6,
+                                offset: Offset(0, 2),
+                              ),
+                            ],
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Container(
+                                width: 8,
+                                height: 8,
+                                decoration: const BoxDecoration(
+                                  color: AppColors.teal,
+                                  shape: BoxShape.circle,
+                                ),
+                              ),
+                              const SizedBox(width: 7),
+                              Text(
+                                '${centers.length} operating ${centers.length == 1 ? 'center' : 'centers'}',
+                                style: const TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w700,
+                                  color: AppColors.teal,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                      Positioned(
+                        right: 10,
+                        bottom: 12,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 4,
+                          ),
+                          decoration: BoxDecoration(
+                            color: Colors.white.withValues(alpha: 0.88),
+                            borderRadius: BorderRadius.circular(6),
+                          ),
+                          child: const Text(
+                            '© OpenStreetMap contributors',
+                            style: TextStyle(
+                              fontSize: 10,
+                              color: AppColors.muted,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
                   ),
                 ),
+                if (_tileLoadFailed)
+                  Row(
+                    children: [
+                      const Expanded(
+                        child: Text('Some map tiles could not load.'),
+                      ),
+                      TextButton(
+                        onPressed: () => setState(() {
+                          _tileLoadFailed = false;
+                          _tileReload++;
+                        }),
+                        child: const Text('Retry map'),
+                      ),
+                    ],
+                  ),
                 const SizedBox(height: 16),
                 if (selectedCenter == null)
                   AppCard(
@@ -273,8 +419,10 @@ class _CenterMapScreenState extends State<CenterMapScreen> {
                             number: i + 1,
                             center: centers[i],
                             occupied: occupancy[centers[i].id] ?? 0,
-                            onTap: () => setState(
-                                () => _selectedCenterId = centers[i].id),
+                            onTap: () => _selectCenter(
+                              centers[i],
+                              locations[centers[i].id],
+                            ),
                           ),
                       ],
                     ),
@@ -283,12 +431,13 @@ class _CenterMapScreenState extends State<CenterMapScreen> {
                   _SelectedCenterCard(
                     number: selectedNumber,
                     center: selectedCenter,
+                    point: selectedPoint,
                     occupied: occupancy[selectedCenter.id] ?? 0,
-                    onShowAll: () => setState(() => _selectedCenterId = null),
+                    onShowAll: () => _fitAllCenters(locations.values),
                   ),
                 const SizedBox(height: 14),
                 const Text(
-                  'Center locations only. No live GPS tracking of evacuees, responders, or vehicles.',
+                  'The map shows centers with saved coordinates.',
                   style: TextStyle(
                     fontSize: 12,
                     color: AppColors.muted,
@@ -303,35 +452,30 @@ class _CenterMapScreenState extends State<CenterMapScreen> {
     );
   }
 
-  Widget _buildPin({
+  Marker _buildMarker({
     required EvacuationCenter center,
     required int number,
-    required Offset pos,
-    required double width,
-    required double height,
+    required LatLng point,
     required bool selected,
+    required VoidCallback onTap,
   }) {
     final pinColor = selected ? AppColors.navy : AppColors.teal;
     final labelBg = selected ? AppColors.navy : Colors.white;
     final labelFg = selected ? Colors.white : AppColors.text;
 
-    final left = (pos.dx * width - 58).clamp(8.0, width - 124.0);
-    final top = (pos.dy * height - 42).clamp(48.0, height - 110.0);
-
-    return Positioned(
-      left: left,
-      top: top,
-      width: 116,
+    return Marker(
+      point: point,
+      width: 120,
+      height: 82,
+      alignment: Alignment.topCenter,
       child: GestureDetector(
-        onTap: () => setState(() {
-          _selectedCenterId = selected ? null : center.id;
-        }),
+        onTap: onTap,
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
             SizedBox(
-              width: 42,
-              height: 48,
+              width: 38,
+              height: 44,
               child: CustomPaint(
                 painter: _PinPainter(color: pinColor),
                 child: Align(
@@ -341,21 +485,21 @@ class _CenterMapScreenState extends State<CenterMapScreen> {
                     style: const TextStyle(
                       color: Colors.white,
                       fontWeight: FontWeight.w800,
-                      fontSize: 15,
+                      fontSize: 14,
                     ),
                   ),
                 ),
               ),
             ),
-            const SizedBox(height: 3),
+            const SizedBox(height: 2),
             Container(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
               decoration: BoxDecoration(
                 color: labelBg,
                 borderRadius: BorderRadius.circular(6),
                 boxShadow: const [
                   BoxShadow(
-                    color: Color(0x18000000),
+                    color: Color(0x20000000),
                     blurRadius: 6,
                     offset: Offset(0, 2),
                   ),
@@ -367,13 +511,46 @@ class _CenterMapScreenState extends State<CenterMapScreen> {
                 overflow: TextOverflow.ellipsis,
                 textAlign: TextAlign.center,
                 style: TextStyle(
-                  fontSize: 12,
+                  fontSize: 11,
                   fontWeight: FontWeight.w700,
                   color: labelFg,
                 ),
               ),
             ),
           ],
+        ),
+      ),
+    );
+  }
+}
+
+class _MapControlButton extends StatelessWidget {
+  final String tooltip;
+  final IconData icon;
+  final VoidCallback onPressed;
+
+  const _MapControlButton({
+    required this.tooltip,
+    required this.icon,
+    required this.onPressed,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: Colors.white.withValues(alpha: 0.95),
+      borderRadius: BorderRadius.circular(8),
+      elevation: 2,
+      child: InkWell(
+        onTap: onPressed,
+        borderRadius: BorderRadius.circular(8),
+        child: Tooltip(
+          message: tooltip,
+          child: SizedBox(
+            width: 34,
+            height: 34,
+            child: Icon(icon, size: 18, color: AppColors.text),
+          ),
         ),
       ),
     );
@@ -443,11 +620,7 @@ class _CenterListRow extends StatelessWidget {
                 ],
               ),
             ),
-            const Icon(
-              Icons.chevron_right,
-              size: 20,
-              color: AppColors.teal,
-            ),
+            const Icon(Icons.chevron_right, size: 20, color: AppColors.teal),
           ],
         ),
       ),
@@ -458,26 +631,29 @@ class _CenterListRow extends StatelessWidget {
 class _SelectedCenterCard extends StatelessWidget {
   final int number;
   final EvacuationCenter center;
+  final LatLng? point;
   final int occupied;
   final VoidCallback onShowAll;
 
   const _SelectedCenterCard({
     required this.number,
     required this.center,
+    required this.point,
     required this.occupied,
     required this.onShowAll,
   });
 
   @override
   Widget build(BuildContext context) {
+    final location = point;
     final ratio = center.capacity == 0
         ? 0.0
         : (occupied / center.capacity).clamp(0.0, 1.0);
     final barColor = ratio >= 0.9
         ? AppColors.danger
         : ratio >= 0.7
-            ? AppColors.amber
-            : AppColors.teal;
+        ? AppColors.amber
+        : AppColors.teal;
 
     return AppCard(
       padding: const EdgeInsets.all(20),
@@ -518,18 +694,14 @@ class _SelectedCenterCard extends StatelessWidget {
           const SizedBox(height: 8),
           Text(
             '${center.barangay}, Valencia City, Bukidnon',
-            style: const TextStyle(
-              fontSize: 13,
-              color: AppColors.muted,
-            ),
+            style: const TextStyle(fontSize: 13, color: AppColors.muted),
           ),
           const SizedBox(height: 4),
-          const Text(
-            'Exact street address and coordinates not provided.',
-            style: TextStyle(
-              fontSize: 12,
-              color: AppColors.subtle,
-            ),
+          Text(
+            location == null
+                ? 'Location unavailable'
+                : '${location.latitude.toStringAsFixed(5)}, ${location.longitude.toStringAsFixed(5)}',
+            style: const TextStyle(fontSize: 12, color: AppColors.subtle),
           ),
           const SizedBox(height: 14),
           Row(
@@ -606,66 +778,11 @@ class _PinPainter extends CustomPainter {
       )
       ..cubicTo(w, h * 0.45, w * 0.85, h * 0.65, w * 0.5, h)
       ..close();
-    canvas.drawShadow(path, Colors.black.withValues(alpha: 0.25), 4, false);
+    canvas.drawShadow(path, Colors.black.withValues(alpha: 0.28), 4, false);
     canvas.drawPath(path, paint);
   }
 
   @override
   bool shouldRepaint(covariant _PinPainter oldDelegate) =>
       oldDelegate.color != color;
-}
-
-class _SchematicMapPainter extends CustomPainter {
-  @override
-  void paint(Canvas canvas, Size size) {
-    final blockPaint = Paint()..color = const Color(0xFFE1E8DC);
-    final parkPaint = Paint()..color = const Color(0xFFD5E8D1);
-
-    const cols = 4;
-    const rows = 5;
-    final cellW = size.width / cols;
-    final cellH = size.height / rows;
-
-    for (var r = 0; r < rows; r++) {
-      for (var c = 0; c < cols; c++) {
-        final isPark = (r + c * 2) % 5 == 0;
-        final rect = RRect.fromRectAndRadius(
-          Rect.fromLTWH(
-            c * cellW + 8,
-            r * cellH + 8,
-            cellW - 16,
-            cellH - 16,
-          ),
-          const Radius.circular(8),
-        );
-        canvas.drawRRect(rect, isPark ? parkPaint : blockPaint);
-      }
-    }
-
-    final roadPaint = Paint()
-      ..color = Colors.white
-      ..strokeWidth = 11
-      ..style = PaintingStyle.stroke;
-
-    // Slight angled roads matching Figma schematic grid
-    for (var c = 0; c <= cols; c++) {
-      final topX = c * cellW + 18;
-      final botX = c * cellW - 22;
-      canvas.drawLine(Offset(topX, -20), Offset(botX, size.height + 20), roadPaint);
-    }
-
-    final crossPaint = Paint()
-      ..color = Colors.white
-      ..strokeWidth = 9
-      ..style = PaintingStyle.stroke;
-
-    for (var r = 1; r < rows; r++) {
-      final leftY = r * cellH + 14;
-      final rightY = r * cellH - 18;
-      canvas.drawLine(Offset(-20, leftY), Offset(size.width + 20, rightY), crossPaint);
-    }
-  }
-
-  @override
-  bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
 }
